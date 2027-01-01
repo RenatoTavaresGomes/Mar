@@ -3,7 +3,7 @@ extends Node3D
 ## O que está a bordo: o jogador do VR, o rifle, o canhão e os arpões. É filho do rebocador.
 ## Os arpões voam aqui em relação ao barco e, quando acertam, ficam presos no tubarão.
 
-enum Item { CABECA = 20, MAO_ESQUERDA, MAO_DIREITA, RIFLE, CANHAO, PES, ARPAO_CANHAO = 30, ARPAO_RIFLE = 50 } # igual ao NetworkManager.gd
+enum Item { CABECA = 20, MAO_ESQUERDA, MAO_DIREITA, RIFLE, CANHAO, PES, EMBARCACAO, ARPAO_CANHAO = 30, ARPAO_RIFLE = 50 } # igual ao NetworkManager.gd
 enum Solto { A_BORDO, VOANDO, NO_TUBARAO = 10 }
 
 const BOCA := Vector3(0.0, 0.025, -0.8)

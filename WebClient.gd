@@ -1,5 +1,6 @@
 extends Node3D
-## Cliente Web: entra na sala do jogo principal e comanda o rebocador ou um tubarão.
+## Cliente Web: entra na sala do jogo principal e comanda o barco ou um tubarão.
+## A embarcação é a que estiver em uso no jogo principal.
 ## Celular: direcional e botões na tela. PC: WASD ou setas, Espaço morde, E sobe, Q desce,
 ## 1 e 2 trocam, 3 vê o jogador do VR de perto, V liga o microfone.
 ## O link pode levar o código: https://usuario.github.io/repositorio/?sala=ABCD
@@ -36,6 +37,8 @@ var _aviso_ate := 0.0
 var _bordo := Bordo.new()
 var _de_perto := true # câmera junto do jogador do VR
 var _casco: StandardMaterial3D
+var _embarcacao := 0 # 0 = rebocador, 1 = barco de mergulho, 2 = canoa: igual ao Boat.embarcacao
+var _malhas_do_barco: Array[Array] = [[], [], []]
 var _voz := VozWeb.new()
 var _fundo_do_mar := 0.0 # 0 = câmera na superfície, 1 = debaixo da água
 var _ao_enviar: JavaScriptObject # precisa ficar guardado, senão o navegador perde a ligação
@@ -101,6 +104,8 @@ func _ready() -> void:
 	add_child(_sala)
 	_criar_tubaroes()
 	_pintar_de_vertices(_rebocador)
+	_criar_outro(1, preload("res://mergulho.glb"))
+	_criar_outro(2, preload("res://canoa.glb"))
 	_bordo.tubaroes = _malhas
 	_rebocador.add_child(_bordo)
 	_bordo.visible = false
@@ -305,9 +310,12 @@ func receber_estado(d: PackedFloat32Array, eu: PackedInt32Array) -> void:
 	for bicho in _bichos:
 		bicho.vivo = false
 	_bordo.comecar_pacote()
+	var embarcacao := 0
 	for i in range(17, d.size() - 7, 8):
 		var qual := int(d[i])
-		if qual >= Bordo.Item.CABECA:
+		if qual == Bordo.Item.EMBARCACAO:
+			embarcacao = int(d[i + 1])
+		elif qual >= Bordo.Item.CABECA:
 			_bordo.receber(qual, int(d[i + 1]), Vector3(d[i + 2], d[i + 3], d[i + 4]), Vector3(d[i + 5], d[i + 6], d[i + 7]))
 		if qual < 0 or qual >= TUBAROES:
 			continue
@@ -316,6 +324,8 @@ func receber_estado(d: PackedFloat32Array, eu: PackedInt32Array) -> void:
 		bicho.estado = int(d[i + 1])
 		_guardar(bicho, Vector3(d[i + 2], d[i + 3] + DORSO_FORA, d[i + 4]), Vector3(d[i + 5], d[i + 6], d[i + 7]))
 	_bordo.terminar_pacote()
+	if embarcacao != _embarcacao:
+		_trocar_embarcacao(embarcacao)
 
 
 @rpc("authority", "reliable")
@@ -392,6 +402,10 @@ func _mover_camera(delta: float) -> void:
 	var quem := _rebocador
 	var recuo := Vector3(0.0, 24.0, 52.0)
 	var mira := Vector3(0.0, 4.0, -14.0)
+	if _embarcacao > 0: # menores: câmera mais perto
+		var perto_dele: float = [1.0, 0.68, 0.45][_embarcacao]
+		recuo *= perto_dele
+		mira *= perto_dele
 	if _papel == Papel.TUBARAO and _meu_tubarao >= 0 and _malhas[_meu_tubarao].visible:
 		quem = _malhas[_meu_tubarao]
 		recuo = Vector3(0.0, 4.2, 10.0)
@@ -399,7 +413,9 @@ func _mover_camera(delta: float) -> void:
 	var perto := _de_perto and _bordo.tem_jogador()
 	_bordo.largura_do_risco = 0.05 if perto else 0.3
 	# De perto, o barco some entre a câmera e o jogador: dá para ver dentro da cabine.
-	_casco.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER if perto else BaseMaterial3D.DISTANCE_FADE_DISABLED
+	for lista in _malhas_do_barco:
+		for malha: MeshInstance3D in lista:
+			(malha.material_override as StandardMaterial3D).distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER if perto else BaseMaterial3D.DISTANCE_FADE_DISABLED
 	if perto:
 		quem = _bordo.cabeca()
 		recuo = Vector3(1.2, 1.1, 3.6)
@@ -443,7 +459,7 @@ func _escrever_dica(delta: float) -> void:
 	_morder.modulate = Color(1.0, 0.35, 0.3) if _pode_morder else Color(1, 1, 1, 0.6)
 	match _papel:
 		Papel.NENHUM:
-			_dica.text = "Escolha: Rebocador ou Tubarão"
+			_dica.text = "Escolha: %s ou Tubarão" % _quer_barco.text
 		Papel.REBOCADOR:
 			_dica.text = ""
 		Papel.TUBARAO:
@@ -482,6 +498,28 @@ func _criar_tubaroes() -> void:
 		_bichos.append({"vivo": false, "estado": Bicho.RONDA})
 
 
+# Mesmo lugar do rebocador; fica escondido até o jogo principal trocar.
+func _criar_outro(qual: int, cena: PackedScene) -> void:
+	var modelo := cena.instantiate() as Node3D
+	for malha: MeshInstance3D in modelo.find_children("*", "MeshInstance3D", true, false):
+		var material := _casco.duplicate() as StandardMaterial3D
+		material.vertex_color_use_as_albedo = false
+		material.albedo_texture = (malha.mesh.surface_get_material(0) as BaseMaterial3D).albedo_texture
+		malha.material_override = material
+		malha.visible = false
+		_malhas_do_barco[qual].append(malha)
+	_rebocador.add_child(modelo)
+
+
+func _trocar_embarcacao(qual: int) -> void:
+	_embarcacao = clampi(qual, 0, _malhas_do_barco.size() - 1)
+	_recem = true
+	for i in _malhas_do_barco.size():
+		for malha: MeshInstance3D in _malhas_do_barco[i]:
+			malha.visible = i == _embarcacao
+	_quer_barco.text = ["Rebocador", "Barco", "Canoa"][_embarcacao]
+
+
 func _pintar_de_vertices(no: Node3D) -> void:
 	var material := StandardMaterial3D.new()
 	_casco = material
@@ -493,3 +531,4 @@ func _pintar_de_vertices(no: Node3D) -> void:
 	material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	for malha: MeshInstance3D in no.find_children("*", "MeshInstance3D", true, false):
 		malha.material_override = material
+		_malhas_do_barco[0].append(malha)
