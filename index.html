@@ -92,7 +92,7 @@ body {
 		</style>
 		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
 <link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
-
+<script>(()=>{const f=window.fetch.bind(window);window.fetch=async(u,o)=>{const e=String(u&&u.url||u);if(/index\.wasm(\?|$)/.test(e)&&window.DecompressionStream){const r=await f(e.replace('index.wasm','index.wasm.bin'));if(r.ok)return new Response(r.body.pipeThrough(new DecompressionStream('gzip')),{headers:{'Content-Type':'application/wasm'}})}return f(u,o)}})()</script>
 	</head>
 	<body>
 		<canvas id="canvas">
