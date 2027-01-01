@@ -18,7 +18,6 @@ var _coisas := {} # número do item -> {no, pos, giro, vel, idade, estado, chego
 var _pacote := 0
 var _corpo := MeshInstance3D.new()
 var _bracos: Array[MeshInstance3D] = []
-var _marca := Label3D.new()
 var _clarao := MeshInstance3D.new()
 var _clarao_idade := 1.0
 
@@ -36,10 +35,6 @@ func cabeca() -> Node3D:
 
 func tem_jogador() -> bool:
 	return cabeca().visible
-
-
-func mostrar_marca(ligar: bool) -> void:
-	_marca.visible = ligar and tem_jogador()
 
 
 func comecar_pacote() -> void:
@@ -143,9 +138,6 @@ func _mover_corpo() -> void:
 	var no_topo := cabeca()
 	var pes: Node3D = _coisas[Item.PES].no
 	_corpo.visible = no_topo.visible and pes.visible
-	_marca.position = no_topo.position + Vector3.UP * 1.5
-	if not _corpo.visible:
-		_marca.visible = false
 	var ombros := no_topo.position - Vector3.UP * 0.14
 	var altura := maxf(ombros.y - pes.position.y, 0.5)
 	_corpo.position = (ombros + Vector3(no_topo.position.x, pes.position.y, no_topo.position.z)) * 0.5
@@ -205,18 +197,6 @@ func _criar_boneco() -> void:
 	tronco.rings = 0
 	_corpo = _malha(tronco, COR_DO_COLETE)
 	add_child(_corpo)
-	_marca.text = "VR"
-	_marca.font_size = 40
-	_marca.outline_size = 14
-	_marca.modulate = Color(1.0, 0.7, 0.2)
-	_marca.outline_modulate = Color(0.0, 0.0, 0.0, 0.8)
-	_marca.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	_marca.fixed_size = true
-	_marca.pixel_size = 0.0016
-	_marca.no_depth_test = true # aparece mesmo com você dentro da cabine
-	_marca.render_priority = 10
-	_marca.outline_render_priority = 9
-	add_child(_marca)
 	var fumaca := SphereMesh.new()
 	fumaca.radius = 0.7
 	fumaca.height = 1.4

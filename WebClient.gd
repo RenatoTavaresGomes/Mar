@@ -1,6 +1,7 @@
 extends Node3D
 ## Cliente Web: entra na sala do jogo principal e comanda o rebocador ou um tubarão.
-## Celular: direcional e botão na tela. PC: WASD ou setas, Espaço morde, 1 e 2 trocam, 3 vê o jogador do VR de perto.
+## Celular: direcional e botões na tela. PC: WASD ou setas, Espaço morde, E sobe, Q desce,
+## 1 e 2 trocam, 3 vê o jogador do VR de perto, V liga o microfone.
 ## O link pode levar o código: https://usuario.github.io/repositorio/?sala=ABCD
 
 enum Papel { NENHUM, REBOCADOR, TUBARAO }
@@ -35,6 +36,8 @@ var _aviso_ate := 0.0
 var _bordo := Bordo.new()
 var _de_perto := true # câmera junto do jogador do VR
 var _casco: StandardMaterial3D
+var _voz := VozWeb.new()
+var _fundo_do_mar := 0.0 # 0 = câmera na superfície, 1 = debaixo da água
 var _ao_enviar: JavaScriptObject # precisa ficar guardado, senão o navegador perde a ligação
 
 # Campo de texto de verdade do navegador: é ele que abre o teclado do celular.
@@ -84,6 +87,8 @@ const FORMULARIO := """
 @onready var _joystick: Joystick = $UI/Jogo/Joystick
 @onready var _canto: Control = $UI/Jogo/CantoMorder
 @onready var _morder: TouchScreenButton = $UI/Jogo/CantoMorder/Morder
+@onready var _subir: TouchScreenButton = $UI/Jogo/CantoMorder/Subir
+@onready var _descer: TouchScreenButton = $UI/Jogo/CantoMorder/Descer
 
 
 func _ready() -> void:
@@ -106,6 +111,9 @@ func _ready() -> void:
 	_quer_tubarao.pressed.connect(_escolher.bind(Papel.TUBARAO))
 	_ver_vr.toggled.connect(_olhar_de_perto)
 	_morder.pressed.connect(_apertar_morder)
+	_voz.falou.connect(_ao_falar)
+	_voz.aviso.connect(receber_aviso)
+	add_child(_voz)
 	get_window().size_changed.connect(_ajustar_tela)
 	_ajustar_tela()
 	_criar_formulario()
@@ -139,6 +147,7 @@ func _ao_conectar() -> void:
 	_formulario(false, "")
 	_jogo.visible = true
 	_bordo.visible = true
+	_voz.mostrar(true)
 	_mudar_papel(Papel.NENHUM)
 
 
@@ -153,6 +162,7 @@ func _mostrar_inicio(motivo: String) -> void:
 	_inicio.visible = not OS.has_feature("web")
 	_jogo.visible = false
 	_bordo.visible = false
+	_voz.mostrar(false)
 	_conectar.disabled = false
 	_dizer(motivo)
 	_joystick.soltar()
@@ -211,6 +221,7 @@ func _unhandled_key_input(evento: InputEvent) -> void:
 		KEY_1: _escolher(Papel.REBOCADOR)
 		KEY_2: _escolher(Papel.TUBARAO)
 		KEY_3: _olhar_de_perto(not _de_perto)
+		KEY_V: _voz.alternar()
 		KEY_SPACE: _apertar_morder()
 
 
@@ -232,11 +243,20 @@ func _apertar_morder() -> void:
 		Input.vibrate_handheld(40)
 
 
-func _movimento() -> Vector2:
+func _movimento() -> Vector3:
 	var teclas := Vector2(
 			_tecla(KEY_D, KEY_RIGHT) - _tecla(KEY_A, KEY_LEFT),
 			_tecla(KEY_W, KEY_UP) - _tecla(KEY_S, KEY_DOWN))
-	return (teclas + _joystick.valor).clampf(-1.0, 1.0)
+	var plano := (teclas + _joystick.valor).clampf(-1.0, 1.0)
+	var sobe := 0.0
+	if _papel == Papel.TUBARAO:
+		sobe = _tecla(KEY_E, KEY_PAGEUP) - _tecla(KEY_Q, KEY_PAGEDOWN) + float(_subir.is_pressed()) - float(_descer.is_pressed())
+	return Vector3(plano.x, plano.y, clampf(sobe, -1.0, 1.0))
+
+
+func _ao_falar(dados: PackedByteArray) -> void:
+	if _jogando:
+		falar.rpc_id(1, dados)
 
 
 func _tecla(a: Key, b: Key) -> float:
@@ -246,8 +266,18 @@ func _tecla(a: Key, b: Key) -> float:
 # Estes têm de existir com o mesmo nome e a mesma marcação do NetworkManager.gd.
 
 @rpc("any_peer", "unreliable")
-func enviar_comando(_movimento_pedido: Vector2, _total_de_mordidas: int) -> void:
+func enviar_comando(_movimento_pedido: Vector3, _total_de_mordidas: int) -> void:
 	pass
+
+
+@rpc("any_peer", "unreliable_ordered")
+func falar(_dados: PackedByteArray) -> void:
+	pass
+
+
+@rpc("authority", "unreliable_ordered")
+func ouvir(quem: int, dados: PackedByteArray) -> void:
+	_voz.tocar(quem, dados)
 
 
 @rpc("any_peer", "reliable")
@@ -367,7 +397,6 @@ func _mover_camera(delta: float) -> void:
 		recuo = Vector3(0.0, 4.2, 10.0)
 		mira = Vector3(0.0, 1.2, -8.0)
 	var perto := _de_perto and _bordo.tem_jogador()
-	_bordo.mostrar_marca(not perto)
 	_bordo.largura_do_risco = 0.05 if perto else 0.3
 	# De perto, o barco some entre a câmera e o jogador: dá para ver dentro da cabine.
 	_casco.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER if perto else BaseMaterial3D.DISTANCE_FADE_DISABLED
@@ -380,15 +409,23 @@ func _mover_camera(delta: float) -> void:
 	_giro_camera = giro if _recem else lerp_angle(_giro_camera, giro, 1.0 - exp(-3.5 * delta))
 	var base := Basis(Vector3.UP, _giro_camera)
 	var centro := quem.global_position * Vector3(1, float(perto), 1)
+	if quem != _rebocador and not perto: # desce junto com o tubarão
+		centro.y = minf(quem.global_position.y + 1.0, 0.0)
 	if get_viewport().get_visible_rect().size.aspect() < 1.0: # celular em pé: mais longe, para caber
 		recuo *= Vector3(0.45, 1.35, 1.35)
 	_camera.look_at_from_position(centro + base * recuo, centro + base * mira)
 	_recem = false
 	_mar.global_position = Vector3(_camera.global_position.x, 0.0, _camera.global_position.z)
+	_fundo_do_mar = 1.0 - smoothstep(-0.6, 0.4, _camera.global_position.y)
+	($Mar/Fundo as Node3D).position.y = -9.0 if centro.y > -0.5 else -30.0
+	($Mar/Fundo as Node3D).visible = _camera.global_position.y > 0.0
 
 
 func _pintar_o_dia() -> void:
-	var ceu := cor_da_noite.lerp(cor_do_dia, _claridade)
+	var ceu := cor_da_noite.lerp(cor_do_dia, _claridade).lerp(Color(0.02, 0.24, 0.34) * lerpf(0.3, 1.0, _claridade), _fundo_do_mar)
+	_ambiente.fog_enabled = _fundo_do_mar > 0.0
+	_ambiente.fog_light_color = ceu
+	_ambiente.fog_density = 0.022 * _fundo_do_mar
 	_ambiente.background_color = ceu
 	_ambiente.ambient_light_color = ceu.lerp(Color.WHITE, 0.4)
 	_ambiente.ambient_light_energy = lerpf(0.45, 0.6, _claridade)
@@ -422,6 +459,9 @@ func _escrever_dica(delta: float) -> void:
 				var lado := (eu.global_basis.inverse() * ate)
 				var onde := "à frente" if absf(atan2(lado.x, -lado.z)) < 0.4 else ("à direita" if lado.x > 0.0 else "à esquerda")
 				_dica.text = "MORDA!" if _pode_morder else "Barco %s, %d m" % [onde, roundi(ate.length())]
+				var fundo := -eu.global_position.y - 1.5
+				if fundo > 2.0:
+					_dica.text += "  |  Fundo %d m" % roundi(fundo)
 			else:
 				_dica.text = ""
 
