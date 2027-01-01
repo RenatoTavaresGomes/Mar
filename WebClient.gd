@@ -32,6 +32,35 @@ var _malhas: Array[Node3D] = []
 var _materiais: Array[ShaderMaterial] = []
 var _baleia := {}
 var _aviso_ate := 0.0
+var _ao_enviar: JavaScriptObject # precisa ficar guardado, senão o navegador perde a ligação
+
+# Campo de texto de verdade do navegador: é ele que abre o teclado do celular.
+const FORMULARIO := """
+(() => {
+	const f = document.createElement("form");
+	f.autocomplete = "off";
+	f.style.cssText = "position:fixed;inset:0;margin:auto;width:min(84vw,340px);height:max-content;box-sizing:border-box;padding:20px;display:flex;flex-direction:column;gap:14px;background:rgba(8,26,38,.88);border-radius:14px;font-family:sans-serif;color:#fff;text-align:center;z-index:10";
+	f.innerHTML = `<label for="codigo" style="font-size:22px">Código da sala</label>
+		<input id="codigo" type="text" maxlength="4" placeholder="ABCD" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" style="width:100%;box-sizing:border-box;padding:12px;font-size:34px;text-align:center;letter-spacing:8px;text-transform:uppercase;border:2px solid #7fb4c9;border-radius:10px;background:#fff;color:#08202e">
+		<button type="submit" style="padding:15px;font-size:22px;border:0;border-radius:10px;background:#e0a030;color:#1a1200">Entrar</button>
+		<div id="motivo" role="status" style="min-height:22px;font-size:17px"></div>`;
+	document.body.appendChild(f);
+	const campo = f.querySelector("input"), botao = f.querySelector("button"), motivo = f.querySelector("#motivo");
+	f.addEventListener("submit", e => {
+		e.preventDefault();
+		campo.blur();
+		window.marEntrar(campo.value);
+	});
+	window.marFormulario = (mostrar, texto, ocupado, codigo) => {
+		f.style.display = mostrar ? "flex" : "none";
+		motivo.textContent = texto;
+		botao.disabled = ocupado;
+		botao.style.opacity = ocupado ? .5 : 1;
+		if (codigo) campo.value = codigo;
+		if (!mostrar) { campo.blur(); document.querySelector("canvas").focus(); }
+	};
+})()
+"""
 
 @onready var _camera: Camera3D = $Camera3D
 @onready var _mar: MeshInstance3D = $Mar
@@ -66,10 +95,12 @@ func _ready() -> void:
 	_conectar.pressed.connect(_entrar)
 	_codigo.text_submitted.connect(func(_t: String) -> void: _entrar())
 	_codigo.text_changed.connect(_ao_digitar)
-	_codigo.focus_entered.connect(_pedir_codigo)
 	_quer_barco.pressed.connect(_escolher.bind(Papel.REBOCADOR))
 	_quer_tubarao.pressed.connect(_escolher.bind(Papel.TUBARAO))
 	_morder.pressed.connect(_apertar_morder)
+	get_window().size_changed.connect(_ajustar_tela)
+	_ajustar_tela()
+	_criar_formulario()
 	_mostrar_inicio("")
 	var sala := _sala_do_link()
 	if sala != "":
@@ -82,12 +113,12 @@ func _ready() -> void:
 func _entrar() -> void:
 	var codigo := SalaWebRTC.limpar_codigo(_codigo.text)
 	if codigo.length() != 4:
-		_motivo.text = "O código tem 4 letras."
+		_dizer("O código tem 4 letras.")
 		return
 	_codigo.text = codigo
 	_codigo.release_focus()
 	_conectar.disabled = true
-	_motivo.text = "Conectando..."
+	_dizer("Procurando a sala %s..." % codigo)
 	_sala.entrar(codigo)
 	multiplayer.multiplayer_peer = _sala.peer
 
@@ -97,6 +128,7 @@ func _ao_conectar() -> void:
 	_recem = true
 	_silencio = 0.0
 	_inicio.visible = false
+	_formulario(false, "")
 	_jogo.visible = true
 	_mudar_papel(Papel.NENHUM)
 
@@ -109,10 +141,10 @@ func _cair(motivo: String) -> void:
 
 
 func _mostrar_inicio(motivo: String) -> void:
-	_inicio.visible = true
+	_inicio.visible = not OS.has_feature("web")
 	_jogo.visible = false
 	_conectar.disabled = false
-	_motivo.text = motivo
+	_dizer(motivo)
 	_joystick.soltar()
 
 
@@ -123,21 +155,35 @@ func _sala_do_link() -> String:
 	return sala if sala.length() == 4 else ""
 
 
-# No celular o teclado não abre dentro do jogo: usa a caixa do próprio navegador.
-func _pedir_codigo() -> void:
-	if not OS.has_feature("web") or not (OS.has_feature("web_android") or OS.has_feature("web_ios")):
+func _dizer(texto: String) -> void:
+	_motivo.text = texto
+	_formulario(true, texto)
+
+
+func _criar_formulario() -> void:
+	if not OS.has_feature("web"):
 		return
-	_codigo.release_focus()
-	_abrir_caixa.call_deferred()
+	_ao_enviar = JavaScriptBridge.create_callback(_receber_codigo)
+	JavaScriptBridge.get_interface("window").marEntrar = _ao_enviar
+	JavaScriptBridge.eval(FORMULARIO, true)
 
 
-func _abrir_caixa() -> void:
-	var escrito: Variant = JavaScriptBridge.eval("window.prompt('Código da sala (4 letras)') || ''")
-	var codigo := SalaWebRTC.limpar_codigo(str(escrito))
-	if codigo != "":
-		_codigo.text = codigo
-		_entrar()
+func _formulario(mostrar: bool, texto: String) -> void:
+	if OS.has_feature("web"):
+		JavaScriptBridge.get_interface("window").marFormulario(mostrar, texto, _conectar.disabled, _codigo.text)
 
+
+func _receber_codigo(valores: Array) -> void:
+	if _jogando or _conectar.disabled:
+		return
+	_codigo.text = str(valores[0])
+	_entrar()
+
+
+# Com o celular em pé, a tela é medida pela largura menor: os botões não encolhem.
+func _ajustar_tela() -> void:
+	var janela := get_window()
+	janela.content_scale_size = Vector2i(480, 800) if janela.size.y > janela.size.x else Vector2i(800, 480)
 
 func _ao_digitar(texto: String) -> void:
 	var limpo := SalaWebRTC.limpar_codigo(texto)
