@@ -102,9 +102,9 @@ layout_mode = 1
 anchors_preset = 5
 anchor_left = 0.5
 anchor_right = 0.5
-offset_left = -160.0
+offset_left = -228.0
 offset_top = 44.0
-offset_right = 160.0
+offset_right = 228.0
 offset_bottom = 90.0
 theme_override_constants/separation = 12
 alignment = 1
@@ -124,6 +124,14 @@ focus_mode = 0
 theme_override_font_sizes/font_size = 20
 toggle_mode = true
 text = "Tubarão"
+
+[node name="VerVR" type="Button" parent="UI/Jogo/Papeis"]
+custom_minimum_size = Vector2(120, 46)
+layout_mode = 2
+focus_mode = 0
+theme_override_font_sizes/font_size = 20
+toggle_mode = true
+text = "Ver VR"
 
 [node name="Placar" type="Label" parent="UI/Jogo"]
 layout_mode = 1

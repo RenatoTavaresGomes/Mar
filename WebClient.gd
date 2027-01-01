@@ -1,6 +1,6 @@
 extends Node3D
 ## Cliente Web: entra na sala do jogo principal e comanda o rebocador ou um tubarão.
-## Celular: direcional e botão na tela. PC: WASD ou setas, Espaço morde, 1 e 2 trocam.
+## Celular: direcional e botão na tela. PC: WASD ou setas, Espaço morde, 1 e 2 trocam, 3 vê o jogador do VR de perto.
 ## O link pode levar o código: https://usuario.github.io/repositorio/?sala=ABCD
 
 enum Papel { NENHUM, REBOCADOR, TUBARAO }
@@ -32,6 +32,9 @@ var _malhas: Array[Node3D] = []
 var _materiais: Array[ShaderMaterial] = []
 var _baleia := {}
 var _aviso_ate := 0.0
+var _bordo := Bordo.new()
+var _de_perto := true # câmera junto do jogador do VR
+var _casco: StandardMaterial3D
 var _ao_enviar: JavaScriptObject # precisa ficar guardado, senão o navegador perde a ligação
 
 # Campo de texto de verdade do navegador: é ele que abre o teclado do celular.
@@ -75,6 +78,7 @@ const FORMULARIO := """
 @onready var _jogo: Control = $UI/Jogo
 @onready var _quer_barco: Button = $UI/Jogo/Papeis/Rebocador
 @onready var _quer_tubarao: Button = $UI/Jogo/Papeis/Tubarao
+@onready var _ver_vr: Button = $UI/Jogo/Papeis/VerVR
 @onready var _placar: Label = $UI/Jogo/Placar
 @onready var _dica: Label = $UI/Jogo/Dica
 @onready var _joystick: Joystick = $UI/Jogo/Joystick
@@ -92,11 +96,15 @@ func _ready() -> void:
 	add_child(_sala)
 	_criar_tubaroes()
 	_pintar_de_vertices(_rebocador)
+	_bordo.tubaroes = _malhas
+	_rebocador.add_child(_bordo)
+	_bordo.visible = false
 	_conectar.pressed.connect(_entrar)
 	_codigo.text_submitted.connect(func(_t: String) -> void: _entrar())
 	_codigo.text_changed.connect(_ao_digitar)
 	_quer_barco.pressed.connect(_escolher.bind(Papel.REBOCADOR))
 	_quer_tubarao.pressed.connect(_escolher.bind(Papel.TUBARAO))
+	_ver_vr.toggled.connect(_olhar_de_perto)
 	_morder.pressed.connect(_apertar_morder)
 	get_window().size_changed.connect(_ajustar_tela)
 	_ajustar_tela()
@@ -130,6 +138,7 @@ func _ao_conectar() -> void:
 	_inicio.visible = false
 	_formulario(false, "")
 	_jogo.visible = true
+	_bordo.visible = true
 	_mudar_papel(Papel.NENHUM)
 
 
@@ -143,6 +152,7 @@ func _cair(motivo: String) -> void:
 func _mostrar_inicio(motivo: String) -> void:
 	_inicio.visible = not OS.has_feature("web")
 	_jogo.visible = false
+	_bordo.visible = false
 	_conectar.disabled = false
 	_dizer(motivo)
 	_joystick.soltar()
@@ -200,6 +210,7 @@ func _unhandled_key_input(evento: InputEvent) -> void:
 	match (evento as InputEventKey).physical_keycode:
 		KEY_1: _escolher(Papel.REBOCADOR)
 		KEY_2: _escolher(Papel.TUBARAO)
+		KEY_3: _olhar_de_perto(not _de_perto)
 		KEY_SPACE: _apertar_morder()
 
 
@@ -207,6 +218,12 @@ func _escolher(papel: Papel) -> void:
 	_quer_barco.release_focus()
 	_quer_tubarao.release_focus()
 	escolher_papel.rpc_id(1, papel)
+
+
+func _olhar_de_perto(ligar: bool) -> void:
+	_de_perto = ligar
+	_recem = true
+	_ver_vr.set_pressed_no_signal(ligar)
 
 
 func _apertar_morder() -> void:
@@ -257,14 +274,18 @@ func receber_estado(d: PackedFloat32Array, eu: PackedInt32Array) -> void:
 	_guardar(_baleia, Vector3(d[13], d[14], d[15]), Vector3(0.0, d[16], 0.0))
 	for bicho in _bichos:
 		bicho.vivo = false
+	_bordo.comecar_pacote()
 	for i in range(17, d.size() - 7, 8):
 		var qual := int(d[i])
+		if qual >= Bordo.Item.CABECA:
+			_bordo.receber(qual, int(d[i + 1]), Vector3(d[i + 2], d[i + 3], d[i + 4]), Vector3(d[i + 5], d[i + 6], d[i + 7]))
 		if qual < 0 or qual >= TUBAROES:
 			continue
 		var bicho := _bichos[qual]
 		bicho.vivo = true
 		bicho.estado = int(d[i + 1])
 		_guardar(bicho, Vector3(d[i + 2], d[i + 3] + DORSO_FORA, d[i + 4]), Vector3(d[i + 5], d[i + 6], d[i + 7]))
+	_bordo.terminar_pacote()
 
 
 @rpc("authority", "reliable")
@@ -275,7 +296,7 @@ func receber_aviso(escrito: String) -> void:
 
 func _mudar_papel(papel: Papel) -> void:
 	_papel = papel
-	_recem = true
+	_olhar_de_perto(papel == Papel.NENHUM)
 	_joystick.visible = papel != Papel.NENHUM
 	_canto.visible = papel == Papel.TUBARAO
 	_joystick.soltar()
@@ -345,13 +366,22 @@ func _mover_camera(delta: float) -> void:
 		quem = _malhas[_meu_tubarao]
 		recuo = Vector3(0.0, 4.2, 10.0)
 		mira = Vector3(0.0, 1.2, -8.0)
+	var perto := _de_perto and _bordo.tem_jogador()
+	_bordo.mostrar_marca(not perto)
+	_bordo.largura_do_risco = 0.05 if perto else 0.3
+	# De perto, o barco some entre a câmera e o jogador: dá para ver dentro da cabine.
+	_casco.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_DITHER if perto else BaseMaterial3D.DISTANCE_FADE_DISABLED
+	if perto:
+		quem = _bordo.cabeca()
+		recuo = Vector3(1.2, 1.1, 3.6)
+		mira = Vector3(0.0, -0.3, -6.0)
 	var frente := -quem.global_basis.z
 	var giro := atan2(-frente.x, -frente.z)
 	_giro_camera = giro if _recem else lerp_angle(_giro_camera, giro, 1.0 - exp(-3.5 * delta))
 	var base := Basis(Vector3.UP, _giro_camera)
-	var centro := quem.global_position * Vector3(1, 0, 1)
+	var centro := quem.global_position * Vector3(1, float(perto), 1)
 	if get_viewport().get_visible_rect().size.aspect() < 1.0: # celular em pé: mais longe, para caber
-		recuo *= 1.35
+		recuo *= Vector3(0.45, 1.35, 1.35)
 	_camera.look_at_from_position(centro + base * recuo, centro + base * mira)
 	_recem = false
 	_mar.global_position = Vector3(_camera.global_position.x, 0.0, _camera.global_position.z)
@@ -414,6 +444,9 @@ func _criar_tubaroes() -> void:
 
 func _pintar_de_vertices(no: Node3D) -> void:
 	var material := StandardMaterial3D.new()
+	_casco = material
+	material.distance_fade_min_distance = 3.5
+	material.distance_fade_max_distance = 4.1
 	material.vertex_color_use_as_albedo = true
 	material.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
 	material.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT
