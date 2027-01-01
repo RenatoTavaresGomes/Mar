@@ -1,0 +1,376 @@
+extends Node3D
+## Cliente Web: entra na sala do jogo principal e comanda o rebocador ou um tubarão.
+## Celular: direcional e botão na tela. PC: WASD ou setas, Espaço morde, 1 e 2 trocam.
+## O link pode levar o código: https://usuario.github.io/repositorio/?sala=ABCD
+
+enum Papel { NENHUM, REBOCADOR, TUBARAO }
+enum Bicho { RONDA, PREPARO, INVESTIDA, MORDIDA, MERGULHO, FUGA, MORTO, RESERVA } # igual ao Shark.Estado
+
+const ENVIOS_POR_SEGUNDO := 20.0
+const TUBAROES := 6
+const SEM_NOTICIA := 8.0
+const DORSO_FORA := 0.35 # aqui o mar é liso: os tubarões nadam um pouco mais altos para serem vistos
+
+@export var cor_do_dia: Color = Color(0.68, 0.82, 0.88)
+@export var cor_da_noite: Color = Color(0.04, 0.07, 0.15)
+
+var _sala := SalaWebRTC.new()
+var _papel := Papel.NENHUM
+var _meu_tubarao := -1
+var _pode_morder := false
+var _mordidas := 0
+var _jogando := false
+var _silencio := 0.0
+var _relogio := 0.0
+var _claridade := 1.0
+var _fase := 0.0
+var _giro_camera := 0.0
+var _recem := true
+var _barco := {} # alvo mais novo de cada coisa: {pos, giro, vel, idade}
+var _bichos: Array[Dictionary] = []
+var _malhas: Array[Node3D] = []
+var _materiais: Array[ShaderMaterial] = []
+var _baleia := {}
+var _aviso_ate := 0.0
+
+@onready var _camera: Camera3D = $Camera3D
+@onready var _mar: MeshInstance3D = $Mar
+@onready var _rebocador: Node3D = $Rebocador
+@onready var _corpo_da_baleia: Node3D = $Baleia
+@onready var _luz: DirectionalLight3D = $Luz
+@onready var _ambiente: Environment = ($Ambiente as WorldEnvironment).environment
+@onready var _inicio: Control = $UI/Inicio
+@onready var _codigo: LineEdit = $UI/Inicio/Caixa/Linhas/Codigo
+@onready var _conectar: Button = $UI/Inicio/Caixa/Linhas/Conectar
+@onready var _motivo: Label = $UI/Inicio/Caixa/Linhas/Motivo
+@onready var _jogo: Control = $UI/Jogo
+@onready var _quer_barco: Button = $UI/Jogo/Papeis/Rebocador
+@onready var _quer_tubarao: Button = $UI/Jogo/Papeis/Tubarao
+@onready var _placar: Label = $UI/Jogo/Placar
+@onready var _dica: Label = $UI/Jogo/Dica
+@onready var _joystick: Joystick = $UI/Jogo/Joystick
+@onready var _canto: Control = $UI/Jogo/CantoMorder
+@onready var _morder: TouchScreenButton = $UI/Jogo/CantoMorder/Morder
+
+
+func _ready() -> void:
+	# A rede é só deste nó, como no NetworkManager.gd: por isso os dois se entendem.
+	get_tree().set_multiplayer(MultiplayerAPI.create_default_interface(), get_path())
+	multiplayer.connected_to_server.connect(_ao_conectar)
+	multiplayer.server_disconnected.connect(_cair.bind("O jogo principal saiu."))
+	multiplayer.connection_failed.connect(_cair.bind("Não deu para conectar."))
+	_sala.falhou.connect(_cair)
+	add_child(_sala)
+	_criar_tubaroes()
+	_pintar_de_vertices(_rebocador)
+	_conectar.pressed.connect(_entrar)
+	_codigo.text_submitted.connect(func(_t: String) -> void: _entrar())
+	_codigo.text_changed.connect(_ao_digitar)
+	_codigo.focus_entered.connect(_pedir_codigo)
+	_quer_barco.pressed.connect(_escolher.bind(Papel.REBOCADOR))
+	_quer_tubarao.pressed.connect(_escolher.bind(Papel.TUBARAO))
+	_morder.pressed.connect(_apertar_morder)
+	_mostrar_inicio("")
+	var sala := _sala_do_link()
+	if sala != "":
+		_codigo.text = sala
+		_entrar()
+
+
+# --- Sala -------------------------------------------------------------------
+
+func _entrar() -> void:
+	var codigo := SalaWebRTC.limpar_codigo(_codigo.text)
+	if codigo.length() != 4:
+		_motivo.text = "O código tem 4 letras."
+		return
+	_codigo.text = codigo
+	_codigo.release_focus()
+	_conectar.disabled = true
+	_motivo.text = "Conectando..."
+	_sala.entrar(codigo)
+	multiplayer.multiplayer_peer = _sala.peer
+
+
+func _ao_conectar() -> void:
+	_jogando = true
+	_recem = true
+	_silencio = 0.0
+	_inicio.visible = false
+	_jogo.visible = true
+	_mudar_papel(Papel.NENHUM)
+
+
+func _cair(motivo: String) -> void:
+	_jogando = false
+	multiplayer.multiplayer_peer = null
+	_sala.fechar()
+	_mostrar_inicio(motivo)
+
+
+func _mostrar_inicio(motivo: String) -> void:
+	_inicio.visible = true
+	_jogo.visible = false
+	_conectar.disabled = false
+	_motivo.text = motivo
+	_joystick.soltar()
+
+
+func _sala_do_link() -> String:
+	if not OS.has_feature("web"):
+		return ""
+	var sala := SalaWebRTC.limpar_codigo(str(JavaScriptBridge.eval("new URLSearchParams(location.search).get('sala') || ''")))
+	return sala if sala.length() == 4 else ""
+
+
+# No celular o teclado não abre dentro do jogo: usa a caixa do próprio navegador.
+func _pedir_codigo() -> void:
+	if not OS.has_feature("web") or not (OS.has_feature("web_android") or OS.has_feature("web_ios")):
+		return
+	_codigo.release_focus()
+	_abrir_caixa.call_deferred()
+
+
+func _abrir_caixa() -> void:
+	var escrito: Variant = JavaScriptBridge.eval("window.prompt('Código da sala (4 letras)') || ''")
+	var codigo := SalaWebRTC.limpar_codigo(str(escrito))
+	if codigo != "":
+		_codigo.text = codigo
+		_entrar()
+
+
+func _ao_digitar(texto: String) -> void:
+	var limpo := SalaWebRTC.limpar_codigo(texto)
+	if limpo != texto:
+		_codigo.text = limpo
+		_codigo.caret_column = limpo.length()
+
+
+# --- Comandos ---------------------------------------------------------------
+
+func _unhandled_key_input(evento: InputEvent) -> void:
+	if not _jogando or not evento.pressed or evento.is_echo():
+		return
+	match (evento as InputEventKey).physical_keycode:
+		KEY_1: _escolher(Papel.REBOCADOR)
+		KEY_2: _escolher(Papel.TUBARAO)
+		KEY_SPACE: _apertar_morder()
+
+
+func _escolher(papel: Papel) -> void:
+	_quer_barco.release_focus()
+	_quer_tubarao.release_focus()
+	escolher_papel.rpc_id(1, papel)
+
+
+func _apertar_morder() -> void:
+	if _papel == Papel.TUBARAO:
+		_mordidas += 1
+		Input.vibrate_handheld(40)
+
+
+func _movimento() -> Vector2:
+	var teclas := Vector2(
+			_tecla(KEY_D, KEY_RIGHT) - _tecla(KEY_A, KEY_LEFT),
+			_tecla(KEY_W, KEY_UP) - _tecla(KEY_S, KEY_DOWN))
+	return (teclas + _joystick.valor).clampf(-1.0, 1.0)
+
+
+func _tecla(a: Key, b: Key) -> float:
+	return float(Input.is_physical_key_pressed(a) or Input.is_physical_key_pressed(b))
+
+
+# Estes têm de existir com o mesmo nome e a mesma marcação do NetworkManager.gd.
+
+@rpc("any_peer", "unreliable")
+func enviar_comando(_movimento_pedido: Vector2, _total_de_mordidas: int) -> void:
+	pass
+
+
+@rpc("any_peer", "reliable")
+func escolher_papel(_novo: int) -> void:
+	pass
+
+
+@rpc("authority", "unreliable")
+func receber_estado(d: PackedFloat32Array, eu: PackedInt32Array) -> void:
+	if d.size() < 17 or eu.size() < 3:
+		return
+	_silencio = 0.0
+	if eu[0] != _papel:
+		_mudar_papel(eu[0] as Papel)
+	if eu[1] != _meu_tubarao:
+		_meu_tubarao = eu[1]
+		_recem = true
+	_pode_morder = eu[2] == 1
+	_guardar(_barco, Vector3(d[0], 0.0, d[1]), Vector3(d[2], d[3], d[4]))
+	_barco.vel = Vector3(d[5], 0.0, d[6])
+	_claridade = d[7]
+	_placar.text = "Nível %d    Tubarões %d    Pontos %d    Casco %d%%" % [maxi(int(d[8]), 1), int(d[9]), int(d[10]), roundi(d[11])]
+	_corpo_da_baleia.visible = d[12] > 0.5
+	_guardar(_baleia, Vector3(d[13], d[14], d[15]), Vector3(0.0, d[16], 0.0))
+	for bicho in _bichos:
+		bicho.vivo = false
+	for i in range(17, d.size() - 7, 8):
+		var qual := int(d[i])
+		if qual < 0 or qual >= TUBAROES:
+			continue
+		var bicho := _bichos[qual]
+		bicho.vivo = true
+		bicho.estado = int(d[i + 1])
+		_guardar(bicho, Vector3(d[i + 2], d[i + 3] + DORSO_FORA, d[i + 4]), Vector3(d[i + 5], d[i + 6], d[i + 7]))
+
+
+@rpc("authority", "reliable")
+func receber_aviso(escrito: String) -> void:
+	_dica.text = escrito
+	_aviso_ate = 3.0
+
+
+func _mudar_papel(papel: Papel) -> void:
+	_papel = papel
+	_recem = true
+	_joystick.visible = papel != Papel.NENHUM
+	_canto.visible = papel == Papel.TUBARAO
+	_joystick.soltar()
+	_quer_barco.set_pressed_no_signal(papel == Papel.REBOCADOR)
+	_quer_tubarao.set_pressed_no_signal(papel == Papel.TUBARAO)
+
+
+# --- Desenho ----------------------------------------------------------------
+
+func _process(delta: float) -> void:
+	_fase += delta * 7.0
+	if not _jogando:
+		_camera.look_at_from_position(Vector3(sin(_fase * 0.01), 0.35, cos(_fase * 0.01)) * 55.0, Vector3(0.0, 5.0, 0.0))
+		_pintar_o_dia()
+		return
+	_silencio += delta
+	if _silencio > SEM_NOTICIA:
+		_cair("A conexão caiu.")
+		return
+	_relogio += delta
+	if _relogio >= 1.0 / ENVIOS_POR_SEGUNDO:
+		_relogio = 0.0
+		enviar_comando.rpc_id(1, _movimento(), _mordidas)
+	if _barco.is_empty():
+		return
+	_acompanhar(_rebocador, _barco, delta)
+	if _corpo_da_baleia.visible:
+		_acompanhar(_corpo_da_baleia, _baleia, delta)
+	for i in TUBAROES:
+		var vivo: bool = _bichos[i].get("vivo", false)
+		if vivo and not _malhas[i].visible:
+			_malhas[i].position = _bichos[i].pos
+		_materiais[i].set_shader_parameter(&"luz", _claridade)
+		_malhas[i].visible = vivo
+		if vivo:
+			_acompanhar(_malhas[i], _bichos[i], delta)
+			_materiais[i].set_shader_parameter(&"fase", _fase * (1.6 if _bichos[i].estado == Bicho.INVESTIDA else 1.0) + i * 1.7)
+	_mover_camera(delta)
+	_pintar_o_dia()
+	_escrever_dica(delta)
+
+
+# Guarda o que chegou e a velocidade, para continuar o movimento entre um pacote e outro.
+func _guardar(alvo: Dictionary, pos: Vector3, giro: Vector3) -> void:
+	var idade: float = alvo.get("idade", 1.0)
+	var antes: Vector3 = alvo.get("pos", pos)
+	var nova := (pos - antes) / maxf(idade, 1.0 / ENVIOS_POR_SEGUNDO)
+	alvo.vel = (alvo.get("vel", Vector3.ZERO) as Vector3).lerp(nova, 0.35) if nova.length() < 60.0 else Vector3.ZERO
+	alvo.pos = pos
+	alvo.giro = giro
+	alvo.idade = 0.0
+
+
+func _acompanhar(no: Node3D, alvo: Dictionary, delta: float) -> void:
+	alvo.idade += delta
+	var previsto: Vector3 = alvo.pos + alvo.vel * minf(alvo.idade, 0.3)
+	var peso := 1.0 - exp(-12.0 * delta)
+	no.position = no.position.lerp(previsto, peso) if no.position.distance_to(previsto) < 40.0 else previsto
+	no.quaternion = no.quaternion.slerp(Quaternion.from_euler(alvo.giro), peso)
+
+
+func _mover_camera(delta: float) -> void:
+	var quem := _rebocador
+	var recuo := Vector3(0.0, 24.0, 52.0)
+	var mira := Vector3(0.0, 4.0, -14.0)
+	if _papel == Papel.TUBARAO and _meu_tubarao >= 0 and _malhas[_meu_tubarao].visible:
+		quem = _malhas[_meu_tubarao]
+		recuo = Vector3(0.0, 4.2, 10.0)
+		mira = Vector3(0.0, 1.2, -8.0)
+	var frente := -quem.global_basis.z
+	var giro := atan2(-frente.x, -frente.z)
+	_giro_camera = giro if _recem else lerp_angle(_giro_camera, giro, 1.0 - exp(-3.5 * delta))
+	var base := Basis(Vector3.UP, _giro_camera)
+	var centro := quem.global_position * Vector3(1, 0, 1)
+	if get_viewport().get_visible_rect().size.aspect() < 1.0: # celular em pé: mais longe, para caber
+		recuo *= 1.35
+	_camera.look_at_from_position(centro + base * recuo, centro + base * mira)
+	_recem = false
+	_mar.global_position = Vector3(_camera.global_position.x, 0.0, _camera.global_position.z)
+
+
+func _pintar_o_dia() -> void:
+	var ceu := cor_da_noite.lerp(cor_do_dia, _claridade)
+	_ambiente.background_color = ceu
+	_ambiente.ambient_light_color = ceu.lerp(Color.WHITE, 0.4)
+	_ambiente.ambient_light_energy = lerpf(0.45, 0.6, _claridade)
+	_luz.light_energy = lerpf(0.25, 1.1, _claridade)
+	var agua := _mar.material_override as ShaderMaterial
+	agua.set_shader_parameter(&"luz", lerpf(0.3, 1.0, _claridade))
+	agua.set_shader_parameter(&"horizonte", ceu)
+	(($Mar/Fundo as MeshInstance3D).mesh.surface_get_material(0) as StandardMaterial3D).albedo_color = Color(0.005, 0.13, 0.22) * lerpf(0.3, 1.0, _claridade)
+
+
+func _escrever_dica(delta: float) -> void:
+	_aviso_ate -= delta
+	if _aviso_ate > 0.0:
+		return
+	_morder.modulate = Color(1.0, 0.35, 0.3) if _pode_morder else Color(1, 1, 1, 0.6)
+	match _papel:
+		Papel.NENHUM:
+			_dica.text = "Escolha: Rebocador ou Tubarão"
+		Papel.REBOCADOR:
+			_dica.text = ""
+		Papel.TUBARAO:
+			if _meu_tubarao < 0 or not _malhas[_meu_tubarao].visible:
+				_dica.text = "Esperando um tubarão livre..."
+			elif _bichos[_meu_tubarao].estado == Bicho.MORTO:
+				_dica.text = "Você foi arpoado!"
+			elif _bichos[_meu_tubarao].estado == Bicho.FUGA:
+				_dica.text = "Ferido! Fugindo..."
+			elif _bichos[_meu_tubarao].estado == Bicho.RONDA:
+				var eu := _malhas[_meu_tubarao]
+				var ate := (_rebocador.global_position - eu.global_position) * Vector3(1, 0, 1)
+				var lado := (eu.global_basis.inverse() * ate)
+				var onde := "à frente" if absf(atan2(lado.x, -lado.z)) < 0.4 else ("à direita" if lado.x > 0.0 else "à esquerda")
+				_dica.text = "MORDA!" if _pode_morder else "Barco %s, %d m" % [onde, roundi(ate.length())]
+			else:
+				_dica.text = ""
+
+
+func _criar_tubaroes() -> void:
+	var modelo: PackedScene = preload("res://tubarao.glb")
+	for i in TUBAROES:
+		var novo := modelo.instantiate() as Node3D
+		var material := ShaderMaterial.new()
+		material.shader = preload("res://tubarao_web.gdshader")
+		for malha: MeshInstance3D in novo.find_children("*", "MeshInstance3D", true, false):
+			malha.material_override = material
+			malha.extra_cull_margin = 1.0
+		novo.visible = false
+		add_child(novo)
+		_malhas.append(novo)
+		_materiais.append(material)
+		_bichos.append({"vivo": false, "estado": Bicho.RONDA})
+
+
+func _pintar_de_vertices(no: Node3D) -> void:
+	var material := StandardMaterial3D.new()
+	material.vertex_color_use_as_albedo = true
+	material.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
+	material.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT
+	material.cull_mode = BaseMaterial3D.CULL_DISABLED
+	for malha: MeshInstance3D in no.find_children("*", "MeshInstance3D", true, false):
+		malha.material_override = material
